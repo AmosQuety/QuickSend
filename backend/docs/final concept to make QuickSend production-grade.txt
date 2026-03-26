@@ -1,0 +1,30 @@
+Application Registry
+
+Example table:
+
+applications
+------------
+id
+name
+api_key
+rate_limit
+created_at
+
+
+Every notification request must include:
+
+x-api-key: app_92XKJ
+
+This enables:
+
+multi-tenant support
+
+security
+
+per-app rate limiting
+
+usage analytics
+
+billing (if it becomes SaaS)
+
+Without this, QuickSend becomes harder to scale across multiple products.

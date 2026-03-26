@@ -1,0 +1,20 @@
+name: Supabase Keep-Alive
+
+on:
+  schedule:
+    - cron: '0 0 */2 * *' # Runs every 2 days at midnight
+  workflow_dispatch: # Allows manual triggering
+
+jobs:
+  ping-supabase:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Supabase URL
+        run: |
+          if [ -z "${{ secrets.SUPABASE_URL }}" ]; then
+            echo "Error: SUPABASE_URL secret is not defined."
+            exit 1
+          fi
+          curl -sI "${{ secrets.SUPABASE_URL }}" | head -n 1
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
