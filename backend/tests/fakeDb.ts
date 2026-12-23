@@ -192,7 +192,7 @@ export const notificationsRepo = {
   },
   async inbox(applicationId: string, recipientId: string, options: { limit: number; offset: number; unreadOnly: boolean }) {
     const all = db.notifications.filter(
-      (n) => n.application_id === applicationId && n.recipient_id === recipientId && n.channel === "inapp" && n.status !== "failed" && n.status !== "skipped"
+      (n) => n.application_id === applicationId && n.recipient_id === recipientId && n.channel === "inapp" && n.status === "sent"
     );
     const rows = options.unreadOnly ? all.filter((n) => !n.read_at) : all;
     return {

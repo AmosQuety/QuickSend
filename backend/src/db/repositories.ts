@@ -302,7 +302,7 @@ export const notificationsRepo = {
       .eq("application_id", applicationId)
       .eq("recipient_id", recipientId)
       .eq("channel", "inapp")
-      .in("status", ["sent", "queued", "processing", "retrying"]);
+      .eq("status", "sent");
     if (options.unreadOnly) query = query.is("read_at", null);
     const result = await query
       .order("created_at", { ascending: false })

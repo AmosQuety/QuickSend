@@ -9,11 +9,10 @@ export default function SettingsProvider({ children }: { children: ReactNode }) 
 
   const update = useCallback(
     (patch: Partial<Settings>) => {
-      setSettings((current) => {
-        const next = { ...current, ...patch };
-        saveSettings(next);
-        return next;
-      });
+      // Save before updating state so requests made right after see the new values.
+      const next = { ...loadSettings(), ...patch };
+      saveSettings(next);
+      setSettings(next);
       queryClient.invalidateQueries();
     },
     [queryClient]
