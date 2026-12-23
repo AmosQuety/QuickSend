@@ -1,39 +1,35 @@
 import { Router } from "express";
-import { redis } from "../services/cache";
-import { getQueueChannel } from "../services/queue";
-import { supabase } from "../services/supabase";
+import { healthRepo } from "../db/repositories";
+import { store } from "../services/cache";
+import { getProviders } from "../services/dispatcher";
+import { getQueue } from "../services/queue";
 
 const router = Router();
 
-router.get("/health", async (req, res) => {
-  const health = {
-    status: "ok",
-    timestamp: new Date().toISOString(),
-    services: {
-      database: "unknown",
-      redis: "unknown",
-      rabbitmq: "unknown"
-    }
+const withTimeout = <T>(promise: Promise<T>, ms: number, fallback: T) =>
+  Promise.race([promise.catch(() => fallback), new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))]);
+
+router.get("/health", async (_req, res) => {
+  const [database, cache, queue] = await Promise.all([
+    withTimeout(healthRepo.ping(), 3000, false),
+    withTimeout(store.ping(), 3000, false),
+    withTimeout(getQueue().ping(), 3000, false)
+  ]);
+
+  const services = {
+    database: database ? "ok" : "error",
+    cache: cache ? "ok" : "error",
+    queue: queue ? "ok" : "error"
   };
+  const healthy = Object.values(services).every((s) => s === "ok");
 
-  try {
-    // Check Supabase
-    const { error: dbError } = await supabase.from("applications").select("count", { count: 'exact', head: true });
-    health.services.database = dbError ? "error" : "ok";
-
-    // Check Redis
-    const redisPing = await redis.ping();
-    health.services.redis = redisPing === "PONG" ? "ok" : "error";
-
-    // Check RabbitMQ
-    const channel = await getQueueChannel();
-    health.services.rabbitmq = channel ? "ok" : "error";
-
-    const isAllOk = Object.values(health.services).every(s => s === "ok");
-    res.status(isAllOk ? 200 : 503).json(health);
-  } catch (error) {
-    res.status(500).json({ ...health, status: "error", error: (error as any).message });
-  }
+  res.status(healthy ? 200 : 503).json({
+    status: healthy ? "ok" : "degraded",
+    timestamp: new Date().toISOString(),
+    services,
+    drivers: { cache: store.kind, queue: getQueue().kind },
+    providers: getProviders().describe()
+  });
 });
 
 export default router;

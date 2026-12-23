@@ -1,109 +1,124 @@
 import { randomUUID } from "node:crypto";
-import { supabase } from "./supabase";
-import { getQueueChannel } from "./queue";
-import type { NotificationRecord, TriggerNotificationRequest } from "../types/notification";
+import { z } from "zod";
+import { HttpError } from "../lib/errors";
+import { logger } from "../lib/logger";
+import { notificationsRepo, subscribersRepo, templatesRepo } from "../db/repositories";
+import { CHANNELS, PRIORITIES, type Application, type Channel, type NotificationRow } from "../types";
+import { getQueue } from "./queue";
 
-export async function queueNotification(applicationKey: string, payload: TriggerNotificationRequest): Promise<NotificationRecord> {
-  // 1. Validate Application
-  const { data: app, error: appError } = await supabase
-    .from("applications")
-    .select("id")
-    .eq("api_key", applicationKey)
-    .single();
+export const triggerSchema = z
+  .object({
+    event: z.string().trim().min(1).max(120),
+    recipient_id: z.string().trim().min(1).max(255),
+    /** One channel, or several with `channels`. If both are left out, every channel with an active template is used. */
+    channel: z.enum(CHANNELS).optional(),
+    channels: z.array(z.enum(CHANNELS)).min(1).max(4).optional(),
+    priority: z.enum(PRIORITIES).default("transactional"),
+    /** Idempotency key: sending the same request_id again returns the original notifications. */
+    request_id: z.string().trim().min(1).max(255).optional(),
+    data: z.record(z.string(), z.unknown()).default({}),
+    /** Optional contact details, saved on the subscriber so later triggers can omit them. */
+    recipient: z
+      .object({
+        email: z.string().email().optional(),
+        phone_number: z.string().min(5).max(20).optional(),
+        push_tokens: z.array(z.string().min(1)).max(20).optional(),
+        preferred_language: z.string().min(2).max(10).optional()
+      })
+      .optional()
+  })
+  .strict();
 
-  if (appError || !app) {
-    throw new Error("Invalid application key");
+export type TriggerInput = z.infer<typeof triggerSchema>;
+
+export type TriggerResult = {
+  duplicate: boolean;
+  notifications: NotificationRow[];
+};
+
+async function resolveChannels(application: Application, input: TriggerInput): Promise<Channel[]> {
+  if (input.channels) return [...new Set(input.channels)];
+  if (input.channel) return [input.channel];
+
+  const templates = await templatesRepo.findActive(application.id, input.event);
+  const channels = [...new Set(templates.map((t) => t.channel))];
+  if (channels.length === 0) {
+    throw new HttpError(
+      422,
+      `No active templates for event "${input.event}". Create a template for it, or pass "channel" in the request.`
+    );
+  }
+  return channels;
+}
+
+export async function triggerNotification(application: Application, input: TriggerInput): Promise<TriggerResult> {
+  // 1. Idempotency: the same request_id returns what was created the first time.
+  if (input.request_id) {
+    const existing = await notificationsRepo.findByRequestId(application.id, input.request_id);
+    if (existing.length > 0) return { duplicate: true, notifications: existing };
   }
 
-  // 2. Idempotency Check (Database Level)
-  if (payload.request_id) {
-    const { data: existing } = await supabase
-      .from("notifications")
-      .select("*")
-      .eq("request_id", payload.request_id)
-      .single();
+  const channels = await resolveChannels(application, input);
 
-    if (existing) {
-      return {
-        id: existing.id,
-        applicationKey,
-        event: payload.event,
-        recipientId: existing.recipient_id,
-        priority: existing.priority,
-        requestId: existing.request_id,
-        data: existing.data,
-        status: existing.status,
-        createdAt: existing.created_at,
-        channel: existing.channel
-      };
+  // 2. Save contact details given inline.
+  if (input.recipient && Object.keys(input.recipient).length > 0) {
+    await subscribersRepo.upsert(application.id, input.recipient_id, input.recipient);
+  }
+
+  // 3. One notification row per channel.
+  const created: NotificationRow[] = [];
+  for (const channel of channels) {
+    try {
+      const row = await notificationsRepo.insert({
+        id: `notif_${randomUUID()}`,
+        application_id: application.id,
+        event_name: input.event,
+        recipient_id: input.recipient_id,
+        channel,
+        priority: input.priority,
+        status: "queued",
+        request_id: input.request_id ?? null,
+        data: input.data,
+        metadata: {},
+        retry_count: 0
+      });
+      created.push(row);
+    } catch (error) {
+      // Two identical requests raced: the unique index caught the second one.
+      if (input.request_id && /duplicate key|unique/i.test(String((error as Error).message))) {
+        const existing = await notificationsRepo.findByRequestId(application.id, input.request_id);
+        if (existing.length > 0) return { duplicate: true, notifications: existing };
+      }
+      throw error;
     }
   }
 
-  // 3. Persist to Database
-  const notificationId = `notif_${randomUUID()}`;
-  const { data: created, error: insertError } = await supabase
-    .from("notifications")
-    .insert({
-      id: notificationId,
-      application_id: app.id,
-      event_name: payload.event,
-      recipient_id: payload.recipient_id,
-      channel: payload.channel,
-      priority: payload.priority,
-      request_id: payload.request_id,
-      data: payload.data,
-      status: "queued"
-    })
-    .select()
-    .single();
-
-  if (insertError || !created) {
-    throw new Error(`Failed to persist notification: ${insertError?.message}`);
+  // 4. Hand them to the workers.
+  const queue = getQueue();
+  for (const row of created) {
+    try {
+      await queue.publish({ notification_id: row.id, priority: row.priority, attempt: 0 });
+    } catch (error) {
+      logger.error({ err: error, notificationId: row.id }, "Failed to queue notification");
+      await notificationsRepo.update(row.id, {
+        status: "failed",
+        metadata: { ...row.metadata, error: "Queue unavailable when the notification was triggered" }
+      });
+      row.status = "failed";
+      throw new HttpError(503, "Notification saved but the queue is unavailable. Retry it from the dashboard.", {
+        notification_id: row.id
+      });
+    }
   }
 
-  // 4. Publish to Queue
-  const channel = await getQueueChannel();
-  const queueName = `notifications.${payload.priority}`;
-  
-  await channel.assertQueue(queueName, { durable: true });
-  channel.sendToQueue(queueName, Buffer.from(JSON.stringify({
-    notification_id: created.id,
-    priority: created.priority
-  })), { persistent: true });
-
-  return {
-    id: created.id,
-    applicationKey,
-    event: created.event_name,
-    recipientId: created.recipient_id,
-    priority: created.priority,
-    requestId: created.request_id,
-    data: created.data,
-    status: created.status,
-    createdAt: created.created_at,
-    channel: created.channel
-  };
+  return { duplicate: false, notifications: created };
 }
 
-export async function getNotificationById(id: string): Promise<NotificationRecord | undefined> {
-  const { data, error } = await supabase
-    .from("notifications")
-    .select("*")
-    .eq("id", id)
-    .single();
-
-  if (error || !data) return undefined;
-
-  return {
-    id: data.id,
-    applicationKey: "", // Not stored directly as key in notifications table
-    event: data.event_name,
-    recipientId: data.recipient_id,
-    priority: data.priority,
-    requestId: data.request_id,
-    data: data.data,
-    status: data.status,
-    createdAt: data.created_at,
-    channel: data.channel
-  };
+/** Put a failed notification back on the queue (from the dashboard). */
+export async function requeueNotification(notification: NotificationRow): Promise<void> {
+  if (!["failed", "skipped"].includes(notification.status)) {
+    throw new HttpError(409, `Only failed or skipped notifications can be retried (this one is ${notification.status})`);
+  }
+  await notificationsRepo.update(notification.id, { status: "queued", retry_count: 0 });
+  await getQueue().publish({ notification_id: notification.id, priority: notification.priority, attempt: 0 });
 }

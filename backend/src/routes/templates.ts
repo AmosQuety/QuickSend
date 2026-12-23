@@ -1,62 +1,145 @@
 import { Router } from "express";
 import { z } from "zod";
-import { supabase } from "../services/supabase";
+import { asyncHandler } from "../lib/asyncHandler";
+import { badRequest, notFound } from "../lib/errors";
+import { templatesRepo } from "../db/repositories";
+import { authenticateTenant } from "../middlewares/auth";
+import { renderTemplate, validateTemplate } from "../services/templateService";
+import { CHANNELS, type Application, type Channel } from "../types";
 
 const router = Router();
+router.use(authenticateTenant);
 
-const templateSchema = z.object({
-  event_name: z.string().min(1),
-  channel: z.enum(["email", "sms", "push", "inapp"]),
-  template_content: z.string().min(1),
-  language: z.string().default("en")
+const eventName = z
+  .string()
+  .trim()
+  .min(1)
+  .max(120)
+  .regex(/^[A-Za-z0-9_.:-]+$/, "event_name may only use letters, numbers and _ . : -");
+
+const templateSchema = z
+  .object({
+    event_name: eventName,
+    channel: z.enum(CHANNELS),
+    language: z.string().trim().min(2).max(10).default("en"),
+    subject: z.string().max(500).nullable().optional(),
+    template_content: z.string().min(1).max(200_000)
+  })
+  .strict();
+
+const updateSchema = templateSchema.pick({ subject: true, template_content: true }).partial().strict();
+
+const previewSchema = z.object({
+  channel: z.enum(CHANNELS),
+  subject: z.string().max(500).nullable().optional(),
+  template_content: z.string().min(1).max(200_000),
+  data: z.record(z.string(), z.unknown()).default({})
 });
 
-// GET /api/v1/templates - List templates
-router.get("/", async (req, res) => {
-  try {
-    const { data, error } = await supabase
-      .from("notification_templates")
-      .select("*")
-      .order("created_at", { ascending: false });
+function assertValid(content: string, subject?: string | null) {
+  const error = validateTemplate(content, subject);
+  if (error) throw badRequest(`Template does not parse: ${error}`);
+}
 
-    if (error) throw error;
-    return res.status(200).json(data);
-  } catch (error: any) {
-    return res.status(500).json({ error: error.message });
-  }
-});
+/** Saving a template creates a new version and makes it the active one. */
+async function saveVersion(
+  application: Application,
+  input: { event_name: string; channel: Channel; language: string; subject?: string | null; template_content: string }
+) {
+  assertValid(input.template_content, input.subject);
+  const latest = await templatesRepo.latestVersion(application.id, input.event_name, input.channel, input.language);
+  await templatesRepo.deactivate(application.id, input.event_name, input.channel, input.language);
+  return templatesRepo.insert({
+    application_id: application.id,
+    event_name: input.event_name,
+    channel: input.channel,
+    language: input.language,
+    subject: input.subject ?? null,
+    template_content: input.template_content,
+    version: latest + 1,
+    is_active: true
+  });
+}
 
-// POST /api/v1/templates - Create template
-router.post("/", async (req, res) => {
-  try {
-    const payload = templateSchema.parse(req.body);
-    const { data, error } = await supabase
-      .from("notification_templates")
-      .insert([payload])
-      .select()
-      .single();
+// GET /api/v1/templates?event_name=&channel=
+router.get(
+  "/",
+  asyncHandler(async (req, res) => {
+    const filters = z
+      .object({ event_name: z.string().optional(), channel: z.enum(CHANNELS).optional() })
+      .parse(req.query);
+    res.json(await templatesRepo.list(req.tenant!.id, filters));
+  })
+);
 
-    if (error) throw error;
-    return res.status(201).json(data);
-  } catch (error: any) {
-    if (error instanceof z.ZodError) return res.status(400).json({ error: error.issues });
-    return res.status(500).json({ error: error.message });
-  }
-});
+// POST /api/v1/templates/preview: render without saving
+router.post(
+  "/preview",
+  asyncHandler(async (req, res) => {
+    const input = previewSchema.parse(req.body);
+    assertValid(input.template_content, input.subject);
+    const rendered = await renderTemplate(
+      { template_content: input.template_content, subject: input.subject ?? null },
+      input.data,
+      input.channel
+    );
+    res.json(rendered);
+  })
+);
 
-// DELETE /api/v1/templates/:id - Delete template
-router.delete("/:id", async (req, res) => {
-  try {
-    const { error } = await supabase
-      .from("notification_templates")
-      .delete()
-      .eq("id", req.params.id);
+router.get(
+  "/:id",
+  asyncHandler(async (req, res) => {
+    const template = await templatesRepo.findById(req.tenant!.id, String(req.params.id));
+    if (!template) throw notFound("Template not found");
+    res.json(template);
+  })
+);
 
-    if (error) throw error;
-    return res.status(204).send();
-  } catch (error: any) {
-    return res.status(500).json({ error: error.message });
-  }
-});
+router.post(
+  "/",
+  asyncHandler(async (req, res) => {
+    const input = templateSchema.parse(req.body);
+    res.status(201).json(await saveVersion(req.tenant!, input));
+  })
+);
+
+// PUT /api/v1/templates/:id: save changes as a new version
+router.put(
+  "/:id",
+  asyncHandler(async (req, res) => {
+    const current = await templatesRepo.findById(req.tenant!.id, String(req.params.id));
+    if (!current) throw notFound("Template not found");
+    const patch = updateSchema.parse(req.body);
+    const saved = await saveVersion(req.tenant!, {
+      event_name: current.event_name,
+      channel: current.channel,
+      language: current.language,
+      subject: patch.subject !== undefined ? patch.subject : current.subject,
+      template_content: patch.template_content ?? current.template_content
+    });
+    res.json(saved);
+  })
+);
+
+// POST /api/v1/templates/:id/activate: roll back to (or forward to) this version
+router.post(
+  "/:id/activate",
+  asyncHandler(async (req, res) => {
+    const template = await templatesRepo.findById(req.tenant!.id, String(req.params.id));
+    if (!template) throw notFound("Template not found");
+    await templatesRepo.deactivate(req.tenant!.id, template.event_name, template.channel, template.language);
+    res.json(await templatesRepo.update(req.tenant!.id, template.id, { is_active: true }));
+  })
+);
+
+router.delete(
+  "/:id",
+  asyncHandler(async (req, res) => {
+    const removed = await templatesRepo.remove(req.tenant!.id, String(req.params.id));
+    if (!removed) throw notFound("Template not found");
+    res.status(204).send();
+  })
+);
 
 export default router;
