@@ -22,8 +22,8 @@ export const DEAD_LETTER_QUEUE = "notifications.dead_letter";
 const retryQueue = (priority: NotificationPriority, delayMs: number) => `notifications.${priority}.retry.${delayMs}`;
 
 /** Round a requested delay up to one of the fixed retry queues. */
-export function pickRetryDelay(delayMs: number): number {
-  return RETRY_DELAYS_MS.find((d) => d >= delayMs) ?? RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1];
+export function pickRetryDelay(delayMs: number, delays: number[] = RETRY_DELAYS_MS): number {
+  return delays.find((d) => d >= delayMs) ?? delays[delays.length - 1];
 }
 
 // ---------------------------------------------------------------------------
@@ -44,7 +44,11 @@ export class RabbitQueue implements QueueDriver {
   private handler: QueueHandler | null = null;
   private closing = false;
 
-  constructor(private readonly url: string, private readonly prefetch: number) {}
+  constructor(
+    private readonly url: string,
+    private readonly prefetch: number,
+    private readonly retryDelays: number[] = RETRY_DELAYS_MS
+  ) {}
 
   private async setup(): Promise<ConfirmChannel> {
     const connection = await connect(this.url);
@@ -64,7 +68,7 @@ export class RabbitQueue implements QueueDriver {
 
     for (const priority of PRIORITIES) {
       await channel.assertQueue(laneQueue(priority), { durable: true });
-      for (const delay of RETRY_DELAYS_MS) {
+      for (const delay of this.retryDelays) {
         await channel.assertQueue(retryQueue(priority, delay), {
           durable: true,
           arguments: {
@@ -115,7 +119,7 @@ export class RabbitQueue implements QueueDriver {
   }
 
   async publish(message: QueueMessage, delayMs = 0): Promise<void> {
-    const queue = delayMs > 0 ? retryQueue(message.priority, pickRetryDelay(delayMs)) : laneQueue(message.priority);
+    const queue = delayMs > 0 ? retryQueue(message.priority, pickRetryDelay(delayMs, this.retryDelays)) : laneQueue(message.priority);
     await this.send(queue, message);
   }
 
@@ -165,6 +169,13 @@ export class RabbitQueue implements QueueDriver {
     } catch {
       return false;
     }
+  }
+
+  /** For tests and tooling: read one message from the dead letter queue. */
+  async takeDeadLetter(): Promise<Record<string, unknown> | null> {
+    const channel = await this.getChannel();
+    const message = await channel.get(DEAD_LETTER_QUEUE, { noAck: true });
+    return message ? JSON.parse(message.content.toString()) : null;
   }
 
   async close(): Promise<void> {

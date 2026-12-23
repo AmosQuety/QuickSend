@@ -4,6 +4,8 @@
 -- database in place: tables are created only when missing, and columns the
 -- application code relies on are added when missing.
 
+begin;
+
 create extension if not exists pgcrypto;
 
 -- ---------------------------------------------------------------------------
@@ -103,6 +105,53 @@ create index if not exists notifications_inbox_idx on notifications (application
 create index if not exists notifications_status_idx on notifications (application_id, status);
 
 -- ---------------------------------------------------------------------------
+-- Upgrade older layouts: the first design keyed recipients by a users(id)
+-- UUID and made request_id unique across every application. QuickSend now
+-- uses each application's own user ids (text) and scopes request_id per app.
+-- ---------------------------------------------------------------------------
+do $$
+declare
+  fk record;
+begin
+  -- Drop foreign keys from recipient/user columns to the old users table.
+  for fk in
+    select tc.table_name, tc.constraint_name
+      from information_schema.table_constraints tc
+      join information_schema.key_column_usage kcu
+        on tc.constraint_name = kcu.constraint_name and tc.table_schema = kcu.table_schema
+     where tc.constraint_type = 'FOREIGN KEY'
+       and tc.table_schema = 'public'
+       and ((tc.table_name = 'notifications' and kcu.column_name = 'recipient_id')
+         or (tc.table_name = 'user_notification_preferences' and kcu.column_name = 'user_id'))
+  loop
+    execute format('alter table %I drop constraint %I', fk.table_name, fk.constraint_name);
+  end loop;
+
+  if exists (select 1 from information_schema.columns
+              where table_schema = 'public' and table_name = 'notifications'
+                and column_name = 'recipient_id' and data_type <> 'character varying') then
+    alter table notifications alter column recipient_id type varchar using recipient_id::text;
+  end if;
+
+  if exists (select 1 from information_schema.columns
+              where table_schema = 'public' and table_name = 'user_notification_preferences'
+                and column_name = 'user_id' and data_type <> 'character varying') then
+    alter table user_notification_preferences alter column user_id type varchar using user_id::text;
+  end if;
+
+  if exists (select 1 from information_schema.columns
+              where table_schema = 'public' and table_name = 'notifications'
+                and column_name = 'id' and data_type <> 'character varying') then
+    alter table notification_deliveries drop constraint if exists notification_deliveries_notification_id_fkey;
+    alter table notifications alter column id type varchar using id::text;
+  end if;
+
+  -- request_id used to be unique across all applications.
+  alter table notifications drop constraint if exists notifications_request_id_key;
+end
+$$;
+
+-- ---------------------------------------------------------------------------
 -- notification_deliveries: the delivery timeline (one row per attempt/event)
 -- ---------------------------------------------------------------------------
 create table if not exists notification_deliveries (
@@ -115,6 +164,28 @@ create table if not exists notification_deliveries (
   attempt              integer not null default 1,
   created_at           timestamptz not null default now()
 );
+
+alter table notification_deliveries add column if not exists error text;
+alter table notification_deliveries add column if not exists attempt integer not null default 1;
+alter table notification_deliveries add column if not exists created_at timestamptz not null default now();
+
+do $$
+begin
+  if exists (select 1 from information_schema.columns
+              where table_schema = 'public' and table_name = 'notification_deliveries'
+                and column_name = 'notification_id' and data_type <> 'character varying') then
+    alter table notification_deliveries drop constraint if exists notification_deliveries_notification_id_fkey;
+    alter table notification_deliveries alter column notification_id type varchar using notification_id::text;
+  end if;
+  if not exists (select 1 from information_schema.table_constraints
+                  where table_schema = 'public' and table_name = 'notification_deliveries'
+                    and constraint_name = 'notification_deliveries_notification_id_fkey') then
+    alter table notification_deliveries
+      add constraint notification_deliveries_notification_id_fkey
+      foreign key (notification_id) references notifications(id) on delete cascade;
+  end if;
+end
+$$;
 
 create index if not exists notification_deliveries_notification_idx
   on notification_deliveries (notification_id, created_at);
@@ -139,6 +210,23 @@ create unique index if not exists user_notification_preferences_unique_idx
   on user_notification_preferences (application_id, user_id, event_name);
 
 -- ---------------------------------------------------------------------------
+-- Rows saved before applications were scoped have no application. When there
+-- is exactly one application, they clearly belong to it.
+-- ---------------------------------------------------------------------------
+do $$
+declare
+  only_app uuid;
+begin
+  if (select count(*) from applications) = 1 then
+    select id into only_app from applications limit 1;
+    update notification_templates        set application_id = only_app where application_id is null;
+    update notifications                 set application_id = only_app where application_id is null;
+    update user_notification_preferences set application_id = only_app where application_id is null;
+  end if;
+end
+$$;
+
+-- ---------------------------------------------------------------------------
 -- Row level security: QuickSend's API uses the service role key, which
 -- bypasses RLS. Enabling RLS with no policies keeps the anon key (used by the
 -- keep-alive workflow) from reading or writing any of these tables.
@@ -149,3 +237,5 @@ alter table notification_templates         enable row level security;
 alter table notifications                  enable row level security;
 alter table notification_deliveries        enable row level security;
 alter table user_notification_preferences  enable row level security;
+
+commit;
