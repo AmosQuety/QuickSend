@@ -55,3 +55,21 @@ describe.skipIf(!url)("RabbitQueue against a real broker", () => {
     expect(String(dead!.reason)).toContain("boom");
   }, 20_000);
 });
+
+describe.skipIf(!url)("RabbitQueue shutdown", () => {
+  it("waits for a message being handled before closing, without crashing", async () => {
+    const queue = new RabbitQueue(url ?? "", 5, [300]);
+    let started = false;
+    let finished = false;
+    await queue.consume(async () => {
+      started = true;
+      await new Promise((r) => setTimeout(r, 300));
+      finished = true;
+    });
+
+    await queue.publish({ notification_id: `notif_close_${Date.now()}`, priority: "batch", attempt: 0 });
+    await waitFor(() => started);
+    await queue.close();
+    expect(finished).toBe(true);
+  }, 10_000);
+});

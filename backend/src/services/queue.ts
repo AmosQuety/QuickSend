@@ -43,6 +43,7 @@ export class RabbitQueue implements QueueDriver {
   private connecting: Promise<ConfirmChannel> | null = null;
   private handler: QueueHandler | null = null;
   private closing = false;
+  private inFlight = 0;
 
   constructor(
     private readonly url: string,
@@ -143,15 +144,35 @@ export class RabbitQueue implements QueueDriver {
           return;
         }
 
+        // Ack or nack can throw if the channel closed while the message was
+        // being handled. RabbitMQ then redelivers it, and the worker skips
+        // notifications that already finished, so it's safe to log and move on.
+        const settle = (action: () => void) => {
+          try {
+            action();
+          } catch (err) {
+            logger.warn({ err, notificationId: message.notification_id }, "Channel closed before the message was acknowledged; it will be redelivered");
+          }
+        };
+
+        this.inFlight += 1;
         handler(message)
-          .then(() => channel.ack(raw))
-          .catch((err) => {
-            // The handler deals with provider errors itself; anything that
-            // reaches here is unexpected, so park the message rather than lose it.
-            logger.error({ err, notificationId: message.notification_id }, "Worker crashed on message");
-            this.publishDeadLetter(message, `worker_error: ${err instanceof Error ? err.message : String(err)}`)
-              .then(() => channel.ack(raw))
-              .catch(() => channel.nack(raw, false, true));
+          .then(
+            () => settle(() => channel.ack(raw)),
+            async (err) => {
+              // The handler deals with provider errors itself; anything that
+              // reaches here is unexpected, so park the message rather than lose it.
+              logger.error({ err, notificationId: message.notification_id }, "Worker crashed on message");
+              try {
+                await this.publishDeadLetter(message, `worker_error: ${err instanceof Error ? err.message : String(err)}`);
+                settle(() => channel.ack(raw));
+              } catch {
+                settle(() => channel.nack(raw, false, true));
+              }
+            }
+          )
+          .finally(() => {
+            this.inFlight -= 1;
           });
       });
     }
@@ -180,6 +201,11 @@ export class RabbitQueue implements QueueDriver {
 
   async close(): Promise<void> {
     this.closing = true;
+    // Let messages being handled finish (up to 5 seconds) so they're acknowledged, not redelivered.
+    const deadline = Date.now() + 5000;
+    while (this.inFlight > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     try {
       await this.channel?.close();
       await this.connection?.close();
