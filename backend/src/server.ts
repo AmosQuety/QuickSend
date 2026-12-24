@@ -1,35 +1,36 @@
-import http from "http";
-import { Server } from "socket.io";
-import app from "./app";
+import http from "node:http";
+import app, { corsOrigins } from "./app";
 import { env } from "./config/env";
-import { startWorker } from "./services/notificationWorker";
-
-const port = env.PORT;
+import { logger } from "./lib/logger";
+import { closeRealtime, attachRealtime } from "./services/realtime";
+import { getQueue } from "./services/queue";
+import { startWorker } from "./services/worker";
 
 const server = http.createServer(app);
-export const io = new Server(server, {
-  cors: {
-    origin: "*",
+attachRealtime(server, corsOrigins());
+
+server.listen(env.PORT, () => {
+  logger.info({ port: env.PORT, env: env.NODE_ENV }, "QuickSend API listening");
+
+  if (env.RUN_WORKER_IN_API) {
+    startWorker().catch((err) => {
+      logger.error({ err }, "Failed to start the notification worker; triggers will queue until it can connect");
+    });
   }
 });
 
-io.on("connection", (socket) => {
-  console.log(`[Socket] Client connected: ${socket.id}`);
-  
-  socket.on("join", (userId: string) => {
-    socket.join(userId);
-    console.log(`[Socket] User ${userId} joined room`);
-  });
+let shuttingDown = false;
+async function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info({ signal }, "Shutting down");
+  const force = setTimeout(() => process.exit(1), 10_000);
+  force.unref();
+  server.close();
+  await closeRealtime().catch(() => undefined);
+  await getQueue().close().catch(() => undefined);
+  process.exit(0);
+}
 
-  socket.on("disconnect", () => {
-    console.log(`[Socket] Client disconnected: ${socket.id}`);
-  });
-});
-
-server.listen(port, () => {
-  console.log(`QuickSend API listening on port ${port}`);
-  
-  startWorker().catch(err => {
-    console.error("Failed to start notification worker:", err);
-  });
-});
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));

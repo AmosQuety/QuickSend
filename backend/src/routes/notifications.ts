@@ -1,86 +1,74 @@
 import { Router } from "express";
 import { z } from "zod";
-
-import { getNotificationById, queueNotification } from "../services/notificationService";
+import { asyncHandler } from "../lib/asyncHandler";
+import { notFound } from "../lib/errors";
+import { pageMeta, paginationSchema } from "../lib/pagination";
+import { deliveriesRepo, notificationsRepo } from "../db/repositories";
+import { authenticateTenant } from "../middlewares/auth";
 import { rateLimiter } from "../middlewares/rateLimiter";
-import { supabase } from "../services/supabase";
+import { requeueNotification, triggerNotification, triggerSchema } from "../services/notificationService";
+import { CHANNELS } from "../types";
 
 const router = Router();
 
-const apiKeySchema = z.string().min(8).startsWith("app_");
+router.use(authenticateTenant);
 
-const triggerSchema = z.object({
-  event: z.string().min(1),
-  recipient_id: z.string().min(1),
-  channel: z.enum(["email", "sms", "push", "inapp"]).default("email"),
-  priority: z.enum(["immediate", "transactional", "batch"]),
-  request_id: z.string().min(1).optional(),
-  data: z.record(z.string(), z.unknown())
+export const notificationFilterSchema = z.object({
+  status: z.enum(["queued", "processing", "retrying", "sent", "skipped", "failed"]).optional(),
+  channel: z.enum(CHANNELS).optional(),
+  event_name: z.string().optional(),
+  recipient_id: z.string().optional(),
+  since: z.string().datetime({ offset: true }).optional()
 });
 
-router.post("/trigger", rateLimiter, async (req, res) => {
-  const apiKeyParse = apiKeySchema.safeParse(req.header("x-api-key"));
+// POST /api/v1/notifications/trigger
+router.post(
+  "/trigger",
+  rateLimiter,
+  asyncHandler(async (req, res) => {
+    const input = triggerSchema.parse(req.body);
+    const result = await triggerNotification(req.tenant!, input);
 
-  if (!apiKeyParse.success) {
-    return res.status(401).json({ error: "Missing or invalid x-api-key header" });
-  }
-
-  const payloadParse = triggerSchema.safeParse(req.body);
-
-  if (!payloadParse.success) {
-    return res.status(400).json({
-      error: "Invalid trigger payload",
-      issues: payloadParse.error.issues
+    res.status(result.duplicate ? 200 : 202).json({
+      notification_id: result.notifications[0]?.id,
+      status: result.notifications[0]?.status,
+      duplicate: result.duplicate,
+      notifications: result.notifications.map((n) => ({ id: n.id, channel: n.channel, status: n.status }))
     });
-  }
+  })
+);
 
-  try {
-    const queued = await queueNotification(apiKeyParse.data, payloadParse.data);
-    return res.status(202).json({
-      notification_id: queued.id,
-      status: queued.status
-    });
-  } catch (error: any) {
-    if (error.message === "Invalid application key") {
-      return res.status(401).json({ error: error.message });
-    }
-    return res.status(500).json({ error: "Internal server error" });
-  }
-});
+// GET /api/v1/notifications
+router.get(
+  "/",
+  asyncHandler(async (req, res) => {
+    const { limit, offset } = paginationSchema.parse(req.query);
+    const filters = notificationFilterSchema.parse(req.query);
+    const { rows, total } = await notificationsRepo.list(req.tenant!.id, filters, limit, offset);
+    res.json({ data: rows, pagination: pageMeta(total, limit, offset) });
+  })
+);
 
-// GET /api/v1/notifications - List all notifications
-router.get("/", async (req, res) => {
-  try {
-    const { data, error } = await supabase
-      .from("notifications")
-      .select(`
-        *,
-        applications (
-          name
-        )
-      `)
-      .order("created_at", { ascending: false })
-      .limit(50);
+// GET /api/v1/notifications/:id  (includes the delivery timeline)
+router.get(
+  "/:id",
+  asyncHandler(async (req, res) => {
+    const notification = await notificationsRepo.findById(String(req.params.id), req.tenant!.id);
+    if (!notification) throw notFound("Notification not found");
+    const timeline = await deliveriesRepo.forNotification(notification.id);
+    res.json({ ...notification, timeline });
+  })
+);
 
-    if (error) throw error;
-    return res.status(200).json(data);
-  } catch (error: any) {
-    return res.status(500).json({ error: error.message });
-  }
-});
-
-router.get("/:id", async (req, res) => {
-  try {
-    const notification = await getNotificationById(req.params.id);
-
-    if (!notification) {
-      return res.status(404).json({ error: "Notification not found" });
-    }
-
-    return res.status(200).json(notification);
-  } catch (error) {
-    return res.status(500).json({ error: "Internal server error" });
-  }
-});
+// POST /api/v1/notifications/:id/retry
+router.post(
+  "/:id/retry",
+  asyncHandler(async (req, res) => {
+    const notification = await notificationsRepo.findById(String(req.params.id), req.tenant!.id);
+    if (!notification) throw notFound("Notification not found");
+    await requeueNotification(notification);
+    res.status(202).json({ notification_id: notification.id, status: "queued" });
+  })
+);
 
 export default router;

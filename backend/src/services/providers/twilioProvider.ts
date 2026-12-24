@@ -1,46 +1,45 @@
 import { Twilio } from "twilio";
-import { Provider, ProviderResponse } from "../../types/provider";
-import { env } from "../../config/env";
+import type { OutgoingMessage, Provider, ProviderResponse, ResolvedRecipient } from "../../types";
+
+const SMS_MAX_LENGTH = 1600; // Twilio's limit for a concatenated message
+
+export function isRetryableTwilioError(error: { status?: number }): boolean {
+  if (typeof error.status !== "number") return true; // network error
+  return error.status === 429 || error.status >= 500;
+}
 
 export class TwilioProvider implements Provider {
-  name = "twilio";
-  channel = "sms" as const;
-  private client: Twilio | null = null;
+  readonly name = "twilio";
+  readonly channel = "sms" as const;
+  private client: Twilio;
 
-  constructor() {
-    if (env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN) {
-      this.client = new Twilio(env.TWILIO_ACCOUNT_SID, env.TWILIO_AUTH_TOKEN);
-    }
+  constructor(
+    accountSid: string,
+    authToken: string,
+    private readonly sender: { messagingServiceSid?: string; from?: string }
+  ) {
+    this.client = new Twilio(accountSid, authToken);
   }
 
-  async send(recipient: string, data: any): Promise<ProviderResponse> {
-    const from = env.TWILIO_MESSAGING_SERVICE_SID || env.TWILIO_PHONE_NUMBER;
-
-    if (!this.client || !from) {
-      return {
-        success: false,
-        error: "Twilio credentials or phone number/messaging service NOT configured",
-        retryable: false
-      };
-    }
+  async send(recipient: ResolvedRecipient, message: OutgoingMessage): Promise<ProviderResponse> {
+    const to = Array.isArray(recipient.address) ? recipient.address[0] : recipient.address;
+    const body = message.body.length > SMS_MAX_LENGTH ? `${message.body.slice(0, SMS_MAX_LENGTH - 1)}…` : message.body;
 
     try {
-      const message = await this.client.messages.create({
-        body: data.body || data.message || "New notification from QuickSend",
-        from: from,
-        to: recipient
+      const sent = await this.client.messages.create({
+        body,
+        to,
+        ...(this.sender.messagingServiceSid
+          ? { messagingServiceSid: this.sender.messagingServiceSid }
+          : { from: this.sender.from })
       });
-
-      return {
-        success: true,
-        messageId: message.sid,
-        retryable: false
-      };
-    } catch (error: any) {
+      return { success: true, messageId: sent.sid, retryable: false };
+    } catch (error) {
+      const err = error as { message?: string; status?: number; code?: number };
       return {
         success: false,
-        error: error.message,
-        retryable: true
+        error: err.code ? `Twilio ${err.code}: ${err.message}` : err.message ?? String(error),
+        retryable: isRetryableTwilioError(err)
       };
     }
   }

@@ -1,40 +1,91 @@
-import { Outlet, Link, useLocation } from 'react-router-dom';
-import { LayoutDashboard, Send, Settings, Bell, Zap } from 'lucide-react';
+import { NavLink, Outlet, Link } from "react-router-dom";
+import { Activity, AppWindow, Bell, LayoutDashboard, Send, Settings, Users, Zap } from "lucide-react";
+import type { ComponentType } from "react";
+import { useApplications, useHealth } from "../api/queries";
+import { useSettings } from "../settingsContext";
 
-const SidebarItem = ({ icon: Icon, label, to, active }: { icon: any, label: string, to: string, active: boolean }) => (
-  <Link 
-    to={to} 
-    className={`flex items-center gap-3 px-4 py-3 rounded-xl cursor-pointer transition-all duration-300 ${active ? 'bg-brand-primary/10 text-brand-primary border border-brand-primary/20' : 'text-gray-400 hover:bg-white/5 hover:text-white'}`}
-  >
-    <Icon size={20} />
-    <span className="font-medium">{label}</span>
-  </Link>
-);
+const NAV: Array<{ to: string; label: string; icon: ComponentType<{ size?: number }>; end?: boolean }> = [
+  { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
+  { to: "/activity", label: "Activity", icon: Activity },
+  { to: "/templates", label: "Templates", icon: Bell },
+  { to: "/subscribers", label: "Subscribers", icon: Users },
+  { to: "/send", label: "Send test", icon: Send },
+  { to: "/applications", label: "Applications", icon: AppWindow },
+  { to: "/settings", label: "Settings", icon: Settings }
+];
+
+function AppPicker() {
+  const { settings, update } = useSettings();
+  const { data: applications } = useApplications();
+  if (!applications || applications.length === 0) return null;
+
+  return (
+    <label className="block">
+      <span className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-gray-500">Application</span>
+      <select
+        value={settings.applicationId}
+        onChange={(e) => update({ applicationId: e.target.value })}
+        className="w-full rounded-xl border border-brand-border bg-white/5 px-3 py-2 text-sm focus:border-brand-primary focus:outline-none"
+      >
+        <option value="">Choose one…</option>
+        {applications.map((app) => (
+          <option key={app.id} value={app.id}>
+            {app.name}
+            {app.is_active ? "" : " (disabled)"}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
 
 const Layout = () => {
-  const location = useLocation();
+  const { settings } = useSettings();
+  const { data: health, isError } = useHealth();
+  const healthy = health?.status === "ok";
 
   return (
     <div className="flex min-h-screen">
-      {/* Sidebar */}
-      <aside className="w-64 border-r border-brand-border p-6 flex flex-col gap-8 fixed h-full bg-brand-bg/50 backdrop-blur-md z-50">
+      <aside className="fixed z-50 flex h-full w-64 flex-col gap-6 border-r border-brand-border bg-brand-bg/50 p-6 backdrop-blur-md">
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 bg-gradient-to-br from-brand-primary to-brand-accent rounded-xl flex items-center justify-center neon-glow">
+          <div className="neon-glow flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-brand-primary to-brand-accent">
             <Zap className="text-black" size={24} fill="currentColor" />
           </div>
           <h1 className="text-xl font-bold tracking-tight">QuickSend</h1>
         </div>
-        
-        <nav className="flex flex-col gap-2">
-          <SidebarItem icon={LayoutDashboard} label="Dashboard" to="/" active={location.pathname === '/'} />
-          <SidebarItem icon={Send} label="Campaigns" to="/campaigns" active={location.pathname === '/campaigns'} />
-          <SidebarItem icon={Bell} label="Templates" to="/templates" active={location.pathname === '/templates'} />
-          <SidebarItem icon={Settings} label="Settings" to="/settings" active={location.pathname === '/settings'} />
+
+        <AppPicker />
+
+        <nav className="flex flex-col gap-1">
+          {NAV.map(({ to, label, icon: Icon, end }) => (
+            <NavLink
+              key={to}
+              to={to}
+              end={end}
+              className={({ isActive }) =>
+                `flex items-center gap-3 rounded-xl px-4 py-2.5 text-sm font-medium transition-all duration-200 ${
+                  isActive ? "border border-brand-primary/20 bg-brand-primary/10 text-brand-primary" : "text-gray-400 hover:bg-white/5 hover:text-white"
+                }`
+              }
+            >
+              <Icon size={18} />
+              {label}
+            </NavLink>
+          ))}
         </nav>
+
+        <div className="mt-auto flex items-center gap-2 text-xs text-gray-500">
+          <span className={`h-2 w-2 rounded-full ${healthy ? "bg-green-400" : isError ? "bg-red-400" : "bg-yellow-400"}`} />
+          {healthy ? "API healthy" : isError ? "API unreachable" : health ? "API degraded" : "Checking API…"}
+        </div>
       </aside>
 
-      {/* Main Content */}
-      <main className="flex-1 ml-64 p-8 overflow-auto">
+      <main className="ml-64 flex-1 overflow-auto p-8">
+        {!settings.adminKey && (
+          <div className="mb-6 rounded-xl border border-brand-primary/30 bg-brand-primary/5 p-4 text-sm text-gray-300">
+            Add your admin key in <Link to="/settings" className="text-brand-primary underline">Settings</Link> to load your data.
+          </div>
+        )}
         <Outlet />
       </main>
     </div>
